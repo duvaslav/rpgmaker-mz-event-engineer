@@ -71,6 +71,21 @@ per-block `code 0` markers and the mirror `505` lines that hand-written JSON usu
 **Advanced & maintenance** — `advanced-tricks` · `script-calls-mz` · `plugins-and-eventing` ·
 `performance` · `debugging` · `event-linting` · `source-index`
 
+## RPG Asset Studio (GUI)
+
+`app/` holds a companion desktop tool — a PyQt6 interface and CLI that extracts assets from
+RPG Maker MV/MZ/VX Ace, WOLF RPG and Unity games: encryption-key discovery, bulk decryption,
+archive unpacking and translatable-text export.
+
+```bash
+cd app
+python -m pip install -r requirements_unity.txt
+python rpg_maker_gui.py
+```
+
+Extraction writes either the game's own folder tree or one flat folder per asset kind — the
+"keep folder structure" switch in the window, `--flat` on the CLI. See `app/README.md`.
+
 ## How it was built
 
 Technical claims are verified against primary sources rather than repeated from tutorials:
