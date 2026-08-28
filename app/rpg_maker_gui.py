@@ -35,6 +35,7 @@ from PyQt6.QtGui import (
     QDesktopServices,
     QFont,
     QFontDatabase,
+    QFontMetrics,
     QIcon,
     QKeySequence,
     QLinearGradient,
@@ -78,6 +79,8 @@ from unity_extractor import (
 from rpg_maker_tool import (
     HEADER_LENGTH,
     KeyCandidate,
+    ProjectBuildOptions,
+    build_editable_project,
     collect_asset_jobs,
     decrypt_asset_job,
     default_output_folder_name,
@@ -91,6 +94,7 @@ from rpg_maker_tool import (
     ENGINE_WOLF_RPG,
     ExtractionOptions,
     find_keys,
+    find_keys_including_game_root,
     key_candidate_to_bytes,
     key_to_bytes,
     normalize_path,
@@ -105,6 +109,9 @@ SETTINGS_ORG = "RPGMakerExtractor"
 SETTINGS_APP = "AssetStudio"
 
 STRUCTURE_EXAMPLE = "img/pictures/Actor1.png"
+
+MODE_ASSETS = "assets"
+MODE_PROJECT = "project"
 
 INPUT_FILE_FILTER = (
     "Архивы игр (*.rgss3a *.rgss2a *.rgssad *.apk *.xapk *.aab *.obb *.assets *.bundle "
@@ -276,6 +283,18 @@ def build_stylesheet() -> str:
         color: {c['text']};
         border-color: {c['border']};
     }}
+    QPushButton#Segment {{
+        background: {c['surface_alt']};
+        border: 1px solid {c['border']};
+        padding: 9px 16px;
+        text-align: center;
+    }}
+    QPushButton#Segment:checked {{
+        background: {c['accent']};
+        border-color: {c['accent']};
+        color: {c['accent_text']};
+        font-weight: 600;
+    }}
     QCheckBox {{
         spacing: 8px;
         padding: 2px 0;
@@ -426,6 +445,49 @@ class ToggleSwitch(QAbstractButton):
         painter.setBrush(THEME.color("knob"))
         painter.drawEllipse(QPoint(int(center_x), self.height() // 2), int(radius), int(radius))
         painter.end()
+
+
+class SegmentedControl(QWidget):
+    """Two mutually exclusive buttons used to pick the run mode."""
+
+    changed = pyqtSignal(str)
+
+    def __init__(self, options: list[tuple[str, str, str]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self._buttons: dict[str, QPushButton] = {}
+        for value, label, tooltip in options:
+            button = QPushButton(label)
+            button.setObjectName("Segment")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setToolTip(tooltip)
+            # The checked segment is bold, so reserve the bold width up front —
+            # otherwise the label is clipped the moment it is selected.
+            bold = QFont(button.font())
+            bold.setBold(True)
+            button.setMinimumWidth(QFontMetrics(bold).horizontalAdvance(label) + 44)
+            button.clicked.connect(lambda _checked, chosen=value: self.changed.emit(chosen))
+            layout.addWidget(button)
+            self._buttons[value] = button
+        layout.addStretch(1)
+        if options:
+            self._buttons[options[0][0]].setChecked(True)
+
+    def value(self) -> str:
+        for value, button in self._buttons.items():
+            if button.isChecked():
+                return value
+        return next(iter(self._buttons))
+
+    def set_value(self, value: str) -> None:
+        button = self._buttons.get(value)
+        if button is not None and not button.isChecked():
+            button.setChecked(True)
+            self.changed.emit(value)
 
 
 class StatusPill(QLabel):
@@ -597,6 +659,8 @@ class ToolWorker(QObject):
                 code = self._run_decrypt(dry_run=False)
             elif self.action == "dry-run":
                 code = self._run_decrypt(dry_run=True)
+            elif self.action == "project":
+                code = self._run_project()
             else:
                 raise RuntimeError(f"Unknown action: {self.action}")
         except Exception as exc:
@@ -715,6 +779,37 @@ class ToolWorker(QObject):
         )
         return 1 if manifest.get("errors") else 0
 
+    def _run_project(self) -> int:
+        if self.cancel_requested:
+            self.log.emit("Cancelled before start.")
+            return 130
+        options = ProjectBuildOptions(
+            source=Path(self.params["input"]),
+            output=Path(self.params["output"]),
+            key=self.params["key"],
+            engine=self.params["engine"],
+            overwrite=self.params["overwrite"],
+            include_runtime=self.params["include_runtime"],
+            strict=self.params["strict"],
+            workers=self.params["workers"] or 0,
+        )
+        result = build_editable_project(
+            options,
+            log=self.log.emit,
+            progress=self.progress.emit,
+            cancelled=lambda: self.cancel_requested,
+        )
+        self.result.emit(
+            {
+                "action": "project",
+                "manifest": result.manifest,
+                "output": str(result.output),
+            }
+        )
+        if result.cancelled:
+            return 130
+        return 1 if result.errors else 0
+
     def _run_keys(self) -> int:
         root = normalize_path(Path(self.params["input"]))
         self.log.emit(f"Searching keys in: {root}")
@@ -745,7 +840,9 @@ class ToolWorker(QObject):
             self.log.emit("Using manual key.")
             return key_to_bytes(key_text)
 
-        candidates = find_keys(input_path, max_text_mb=self.params["max_text_mb"])
+        candidates = find_keys_including_game_root(
+            input_path, max_text_mb=self.params["max_text_mb"]
+        )
         if candidates:
             selected = candidates[0]
             self.log.emit(
@@ -886,7 +983,7 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(body, stretch=1)
 
         self.setCentralWidget(central)
-        self._apply_engine_mode()
+        self._apply_mode()
         self._update_structure_preview()
 
     def _build_header(self) -> QWidget:
@@ -931,6 +1028,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 6, 0)
         layout.setSpacing(12)
         layout.addWidget(self._build_source_card())
+        layout.addWidget(self._build_mode_card())
         layout.addWidget(self._build_output_card())
         layout.addWidget(self._build_structure_card())
         layout.addWidget(self._build_content_card())
@@ -984,6 +1082,31 @@ class MainWindow(QMainWindow):
         self.input_edit.textChanged.connect(self._input_changed)
         return card
 
+    def _build_mode_card(self) -> QWidget:
+        card = Card("Режим")
+        self.mode_control = SegmentedControl(
+            [
+                (
+                    MODE_ASSETS,
+                    "Извлечь ассеты",
+                    "Достать картинки, аудио и текст в отдельную папку",
+                ),
+                (
+                    MODE_PROJECT,
+                    "Распаковать в проект",
+                    "Собрать копию игры, готовую к открытию в редакторе RPG Maker",
+                ),
+            ]
+        )
+        self.mode_control.changed.connect(self._apply_mode)
+        card.add_widget(self.mode_control)
+
+        self.mode_hint = QLabel("")
+        self.mode_hint.setObjectName("Hint")
+        self.mode_hint.setWordWrap(True)
+        card.add_widget(self.mode_hint)
+        return card
+
     def _build_output_card(self) -> QWidget:
         card = Card("Куда сохранить")
         grid = QGridLayout()
@@ -1021,6 +1144,7 @@ class MainWindow(QMainWindow):
 
     def _build_structure_card(self) -> QWidget:
         card = Card("Структура папок")
+        self.structure_card = card
 
         row = QHBoxLayout()
         row.setSpacing(12)
@@ -1109,6 +1233,7 @@ class MainWindow(QMainWindow):
         self.verbose_check = QCheckBox("Подробный лог")
         self.comments_check = QCheckBox("Извлекать комментарии")
         self.show_keys_check = QCheckBox("Диагностика с ключами")
+        self.include_runtime_check = QCheckBox("Копировать движок игры (exe, dll) в проект")
 
         flags = QGridLayout()
         flags.setHorizontalSpacing(14)
@@ -1122,6 +1247,7 @@ class MainWindow(QMainWindow):
                 self.verbose_check,
                 self.comments_check,
                 self.show_keys_check,
+                self.include_runtime_check,
             )
         ):
             flags.addWidget(widget, index // 2, index % 2)
@@ -1183,7 +1309,7 @@ class MainWindow(QMainWindow):
         self.cancel_button.clicked.connect(self._cancel_worker)
         self.extract_all_button = QPushButton("Извлечь всё")
         self.extract_all_button.setObjectName("Primary")
-        self.extract_all_button.clicked.connect(lambda: self._start_worker("extract-unified"))
+        self.extract_all_button.clicked.connect(self._run_primary)
 
         buttons.addWidget(self.find_keys_button)
         buttons.addWidget(self.dry_run_button)
@@ -1200,7 +1326,7 @@ class MainWindow(QMainWindow):
         open_shortcut.activated.connect(self._choose_input)
         for sequence in ("Ctrl+Return", "Ctrl+Enter"):
             run_shortcut = QShortcut(QKeySequence(sequence), self)
-            run_shortcut.activated.connect(lambda: self._start_worker("extract-unified"))
+            run_shortcut.activated.connect(self._run_primary)
         cancel_shortcut = QShortcut(QKeySequence("Esc"), self)
         cancel_shortcut.activated.connect(self._cancel_worker)
 
@@ -1283,13 +1409,14 @@ class MainWindow(QMainWindow):
         if not text:
             return
         input_path = Path(text)
+        suffix = "_project" if self._is_project_mode() else ""
         if input_path.is_file():
-            self.output_name_edit.setText(f"{input_path.stem}_decoded")
+            self.output_name_edit.setText(f"{input_path.stem}{suffix or '_decoded'}")
         else:
             try:
-                self.output_name_edit.setText(default_output_folder_name(input_path))
+                self.output_name_edit.setText(default_output_folder_name(input_path, suffix))
             except (OSError, ValueError):
-                self.output_name_edit.setText(f"{input_path.name}_decoded")
+                self.output_name_edit.setText(f"{input_path.name}{suffix or '_decoded'}")
         self._update_output_preview()
 
     def _output_path(self) -> Path:
@@ -1324,28 +1451,70 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------------------- state
 
+    def _run_primary(self) -> None:
+        self._start_worker(
+            "project" if self.mode_control.value() == MODE_PROJECT else "extract-unified"
+        )
+
+    def _is_project_mode(self) -> bool:
+        return self.mode_control.value() == MODE_PROJECT
+
+    def _apply_mode(self, _value: str | None = None) -> None:
+        project = self._is_project_mode()
+        self.extract_all_button.setText("Собрать проект" if project else "Извлечь всё")
+        if project:
+            self.mode_hint.setText(
+                "Копия игры, готовая к открытию в редакторе: папка www раскрывается в корень "
+                "проекта, зашифрованные ассеты расшифровываются, флаги шифрования в System.json "
+                "снимаются, при необходимости создаётся файл проекта. Только RPG Maker MV и MZ."
+            )
+        else:
+            self.mode_hint.setText(
+                "Картинки, аудио и текст выгружаются в отдельную папку — игра не собирается."
+            )
+        self._apply_engine_mode()
+        self._update_auto_output_name()
+        self._update_output_preview()
+
     def _apply_engine_mode(self) -> None:
-        is_unity = self.engine_combo.currentText() == ENGINE_UNITY
-        is_auto = self.engine_combo.currentText() == ENGINE_AUTO
+        """Enable exactly the controls the current engine and mode can use."""
+
+        engine = self.engine_combo.currentText()
+        is_unity = engine == ENGINE_UNITY
+        is_auto = engine == ENGINE_AUTO
+        # A project is a full copy of the game, so the asset filters and the
+        # flat layout have nothing to act on.
+        project = self._is_project_mode()
+
         for widget in (
             self.key_label,
             self.key_edit,
             self.strict_check,
             self.force_xor_check,
             self.preserve_time_check,
-            self.comments_check,
-            self.show_keys_check,
-            self.video_check,
         ):
             widget.setEnabled(not is_unity)
-        self.unity_version_label.setEnabled(is_unity or is_auto)
-        self.unity_version_edit.setEnabled(is_unity or is_auto)
-        self.text_check.setEnabled(is_unity or is_auto)
-        self.fonts_check.setEnabled(is_unity or is_auto)
+        for widget in (self.comments_check, self.show_keys_check):
+            widget.setEnabled(not is_unity and not project)
+
+        unity_fields = (is_unity or is_auto) and not project
+        self.unity_version_label.setEnabled(unity_fields)
+        self.unity_version_edit.setEnabled(unity_fields)
+
+        self.images_check.setEnabled(not project)
+        self.audio_check.setEnabled(not project)
+        self.video_check.setEnabled(not is_unity and not project)
+        self.text_check.setEnabled((is_unity or is_auto) and not project)
+        self.fonts_check.setEnabled((is_unity or is_auto) and not project)
+
+        self.structure_card.setEnabled(not project)
+        self.structure_switch.setEnabled(not project)
+        self.include_runtime_check.setEnabled(project)
+
         if self.worker is None:
             self.find_keys_button.setEnabled(not is_unity)
-            self.dry_run_button.setEnabled(not is_unity)
-            self.decrypt_button.setEnabled(not is_unity)
+            self.dry_run_button.setEnabled(not is_unity and not project)
+            self.decrypt_button.setEnabled(not is_unity and not project)
 
     def _selected_kinds(self) -> set[str]:
         kinds: set[str] = set()
@@ -1372,7 +1541,22 @@ class MainWindow(QMainWindow):
         unity_mode = requested_engine == ENGINE_UNITY or (
             requested_engine == ENGINE_AUTO and unity_detected
         )
-        if unity_mode:
+        if self._is_project_mode():
+            if Path(input_text).is_file():
+                QMessageBox.warning(
+                    self,
+                    "Режим проекта",
+                    "Выберите папку игры: собрать проект из одного файла нельзя.",
+                )
+                return None
+            if requested_engine == ENGINE_UNITY:
+                QMessageBox.warning(
+                    self,
+                    "Режим проекта",
+                    "Режим проекта работает только с RPG Maker MV и MZ.",
+                )
+                return None
+        elif unity_mode:
             if not any(
                 (
                     self.images_check.isChecked(),
@@ -1399,6 +1583,8 @@ class MainWindow(QMainWindow):
             "force_xor": self.force_xor_check.isChecked(),
             "preserve_time": self.preserve_time_check.isChecked(),
             "preserve_structure": self.structure_switch.isChecked(),
+            "mode": self.mode_control.value(),
+            "include_runtime": self.include_runtime_check.isChecked(),
             "verbose": self.verbose_check.isChecked(),
             "comments": self.comments_check.isChecked(),
             "show_keys": self.show_keys_check.isChecked(),
@@ -1422,7 +1608,7 @@ class MainWindow(QMainWindow):
             params["engine"] == ENGINE_AUTO
             and detect_unity_input(Path(params["input"])).confidence >= 0.65
         )
-        if unity_mode and action not in {"inspect", "extract-unified"}:
+        if unity_mode and action not in {"inspect", "extract-unified", "project"}:
             QMessageBox.information(
                 self,
                 "Unity",
@@ -1491,7 +1677,7 @@ class MainWindow(QMainWindow):
                     f"{detection.engine} · {detection.confidence:.2f}{edition}", state
                 )
             return
-        if action in {"extract-unified", "decrypt"}:
+        if action in {"extract-unified", "decrypt", "project"}:
             output = result.get("output")
             if output:
                 self.last_output = Path(output)
@@ -1572,6 +1758,7 @@ class MainWindow(QMainWindow):
             str(settings.value("output_parent", str(DEFAULT_OUTPUT_PARENT)))
         )
         self.engine_combo.setCurrentText(str(settings.value("engine", ENGINE_AUTO)))
+        self.mode_control.set_value(str(settings.value("mode", MODE_ASSETS)))
         for key, widget in self._persisted_checks().items():
             stored = settings.value(key)
             if stored is not None:
@@ -1586,6 +1773,7 @@ class MainWindow(QMainWindow):
         settings.setValue("input", self.input_edit.text().strip())
         settings.setValue("output_parent", self.output_parent_edit.text().strip())
         settings.setValue("engine", self.engine_combo.currentText())
+        settings.setValue("mode", self.mode_control.value())
         settings.setValue("workers", self.workers_spin.value())
         for key, widget in self._persisted_checks().items():
             settings.setValue(key, widget.isChecked())
@@ -1606,6 +1794,7 @@ class MainWindow(QMainWindow):
             "verbose": self.verbose_check,
             "comments": self.comments_check,
             "show_keys": self.show_keys_check,
+            "include_runtime": self.include_runtime_check,
         }
 
     def closeEvent(self, event: Any) -> None:

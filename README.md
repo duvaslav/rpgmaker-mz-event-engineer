@@ -83,8 +83,11 @@ python -m pip install -r requirements_unity.txt
 python rpg_maker_gui.py
 ```
 
-Extraction writes either the game's own folder tree or one flat folder per asset kind — the
-"keep folder structure" switch in the window, `--flat` on the CLI. See `app/README.md`.
+Two run modes: extract assets — writing either the game's own folder tree or one flat folder
+per asset kind ("keep folder structure" in the window, `--flat` on the CLI) — or rebuild a
+deployed MV/MZ game as a project folder the editor can open, with `www/` flattened up, assets
+decrypted and the encryption flags cleared (`python rpg_maker_tool.py project <game>`).
+See `app/README.md`.
 
 ## How it was built
 

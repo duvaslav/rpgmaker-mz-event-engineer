@@ -111,6 +111,28 @@ WOLF_ARCHIVE_EXTENSIONS = {
 }
 WOLF_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
+GAME_ROOT_MARKERS: tuple[tuple[str, ...], ...] = (
+    ("Game.rpgproject",),
+    ("Game.rmmzproject",),
+    ("www", "data", "System.json"),
+    ("data", "System.json"),
+    ("www", "js", "rpg_core.js"),
+    ("js", "rpg_core.js"),
+    ("www", "js", "rmmz_core.js"),
+    ("js", "rmmz_core.js"),
+    ("Data", "System.rvdata2"),
+)
+
+# Folder names that describe a game's insides rather than the game itself, so a
+# selected subfolder never becomes the output name.
+GENERIC_GAME_FOLDER_NAMES = {
+    "animations", "audio", "battlebacks1", "battlebacks2", "bgm", "bgs",
+    "characters", "data", "effects", "enemies", "extracted", "faces", "fonts",
+    "game", "icon", "img", "js", "libs", "me", "movies", "parallaxes",
+    "pictures", "plugins", "save", "se", "sv_actors", "sv_enemies", "system",
+    "tilesets", "titles1", "titles2", "www",
+}
+
 TEXT_EXTENSIONS = {
     ".json",
     ".js",
@@ -627,11 +649,63 @@ def find_game_title(root: Path, max_text_mb: int = 5) -> str | None:
     return None
 
 
-def default_output_folder_name(input_path: Path) -> str:
+def find_game_root_upwards(path: Path, max_levels: int = 8) -> Path | None:
+    """Walk up from ``path`` until a folder looks like the game's own root.
+
+    Users often point the tool at a subfolder — ``…/Marie's Adventure/www/img``
+    when they only want the pictures. The game title, the encryption key and the
+    project layout all live further up, so the root has to be found from there.
+    Returns ``None`` when nothing above the path looks like a game.
+    """
+
+    current = normalize_path(path)
+    if current.is_file():
+        current = current.parent
+    for _ in range(max_levels + 1):
+        # www itself matches the data/ and js/ markers, but the game — and its
+        # title, key and project file — is the folder holding www.
+        if current.name.lower() != "www" and any(
+            current.joinpath(*marker).exists() for marker in GAME_ROOT_MARKERS
+        ):
+            return current
+        if current.parent == current:
+            break
+        current = current.parent
+    return None
+
+
+def meaningful_folder_name(path: Path, max_levels: int = 6) -> str:
+    """First folder name above ``path`` that names something, not a game subfolder.
+
+    ``…/Marie's Adventure/www/img`` is named after the game, not after ``img``.
+    """
+
+    current = normalize_path(path)
+    if current.is_file():
+        current = current.parent
+    fallback = current.name
+    for _ in range(max_levels + 1):
+        if current.name and current.name.lower() not in GENERIC_GAME_FOLDER_NAMES:
+            return current.name
+        if current.parent == current:
+            break
+        current = current.parent
+    return fallback
+
+
+def default_output_folder_name(input_path: Path, suffix: str = "") -> str:
     input_path = normalize_path(input_path)
-    title = find_game_title(input_path)
-    base_name = title or (input_path.stem if input_path.is_file() else input_path.name)
-    return sanitize_folder_name(base_name)
+    game_root = find_game_root_upwards(input_path)
+    title = find_game_title(game_root or input_path)
+    if title:
+        base_name = title
+    elif input_path.is_file():
+        base_name = input_path.stem
+    elif game_root is not None and game_root != input_path:
+        base_name = game_root.name
+    else:
+        base_name = meaningful_folder_name(input_path)
+    return sanitize_folder_name(base_name) + suffix
 
 
 def has_file(root: Path, *parts: str) -> bool:
@@ -2675,6 +2749,330 @@ def run_unified_extraction(options: ExtractionOptions) -> ExtractionResult:
     return resource_result
 
 
+# ---------------------------------------------------------------------------
+# Editable project rebuild
+# ---------------------------------------------------------------------------
+
+# nw.js runtime that a deployed game carries around; an editable project has no
+# use for it, and it is what makes a "copy of the game folder" huge.
+RUNTIME_DIR_NAMES = {"locales", "swiftshader", "pnacl"}
+RUNTIME_FILE_SUFFIXES = {".exe", ".dll", ".pak", ".so", ".dylib", ".msi", ".sys", ".bin"}
+RUNTIME_FILE_NAMES = {"debug.log", "credits.html.bak"}
+
+PROJECT_MARKERS: dict[str, tuple[str, str]] = {
+    ENGINE_RPGMAKER_MV: ("Game.rpgproject", "RPGMV 1.6.2"),
+    ENGINE_RPGMAKER_MZ: ("Game.rmmzproject", "RPGMZ 1.0.0"),
+}
+
+
+@dataclass
+class ProjectBuildOptions:
+    source: Path
+    output: Path
+    key: str = "auto"
+    engine: str = ENGINE_AUTO
+    overwrite: bool = False
+    include_runtime: bool = False
+    strict: bool = True
+    workers: int = 0
+
+
+@dataclass
+class ProjectBuildResult:
+    output: Path
+    engine: str
+    manifest: dict[str, Any]
+    files_copied: int = 0
+    files_decrypted: int = 0
+    files_skipped: int = 0
+    cancelled: bool = False
+    warnings: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
+def is_runtime_file(relative: Path) -> bool:
+    parts = [part.lower() for part in relative.parts]
+    if parts and parts[0] in RUNTIME_DIR_NAMES:
+        return True
+    if relative.name.lower() in RUNTIME_FILE_NAMES:
+        return True
+    return relative.suffix.lower() in RUNTIME_FILE_SUFFIXES
+
+
+def project_content_root(game_root: Path) -> Path:
+    """Folder holding data/img/js — ``www`` in a deployed MV game, else the root.
+
+    Flattening ``www`` up is what turns a deployed game back into the layout the
+    editor expects.
+    """
+
+    www = game_root / "www"
+    if www.is_dir() and (www / "data").is_dir():
+        return www
+    return game_root
+
+
+def plan_project_copy(
+    game_root: Path,
+    content_root: Path,
+    include_runtime: bool = False,
+) -> list[tuple[Path, Path]]:
+    entries: list[tuple[Path, Path]] = []
+    seen: set[str] = set()
+    for path in sorted(iter_files(content_root)):
+        relative = path.relative_to(content_root)
+        if not include_runtime and is_runtime_file(relative):
+            continue
+        entries.append((path, relative))
+        seen.add(relative.as_posix().lower())
+    if content_root != game_root:
+        # Files that live beside www/ — package.json, Game.rpgproject, icons.
+        for path in sorted(game_root.iterdir()):
+            if not path.is_file():
+                continue
+            relative = Path(path.name)
+            if not include_runtime and is_runtime_file(relative):
+                continue
+            if relative.as_posix().lower() in seen:
+                continue
+            entries.append((path, relative))
+            seen.add(relative.as_posix().lower())
+    return entries
+
+
+def patch_system_json_for_editing(project_root: Path) -> tuple[bool, list[str]]:
+    """Clear the encryption flags so the editor and the game read plain files."""
+
+    system_path = project_root / "data" / "System.json"
+    if not system_path.is_file():
+        return False, ["data/System.json was not found; encryption flags were left as they were."]
+    try:
+        data = json.loads(system_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return False, [f"data/System.json could not be read: {exc}"]
+    if not isinstance(data, dict):
+        return False, ["data/System.json has an unexpected shape; encryption flags were left as they were."]
+
+    changed = False
+    if data.pop("encryptionKey", None) is not None:
+        changed = True
+    for flag in ("hasEncryptedImages", "hasEncryptedAudio"):
+        if data.get(flag):
+            data[flag] = False
+            changed = True
+    if changed:
+        atomic_write_json(system_path, data)
+    return changed, []
+
+
+def fix_package_json_main(project_root: Path) -> bool:
+    """Point package.json at index.html once www/ has been flattened up."""
+
+    package_path = project_root / "package.json"
+    if not package_path.is_file():
+        return False
+    try:
+        data = json.loads(package_path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    main = data.get("main")
+    if not isinstance(main, str) or not main.lower().startswith("www/"):
+        return False
+    data["main"] = main[4:]
+    atomic_write_json(package_path, data)
+    return True
+
+
+def ensure_project_marker(project_root: Path, engine: str) -> str | None:
+    """Create Game.rpgproject / Game.rmmzproject when the game shipped without it."""
+
+    if any((project_root / name).is_file() for name, _content in PROJECT_MARKERS.values()):
+        return None
+    marker = PROJECT_MARKERS.get(engine)
+    if marker is None:
+        return None
+    name, content = marker
+    (project_root / name).write_text(f"{content}\n", encoding="utf-8")
+    return name
+
+
+def build_editable_project(
+    options: ProjectBuildOptions,
+    *,
+    log: Any = None,
+    progress: Any = None,
+    cancelled: Any = None,
+) -> ProjectBuildResult:
+    """Rebuild a deployed RPG Maker game as a folder the editor can open.
+
+    The game is copied into ``options.output`` with ``www`` flattened up to the
+    project root, every encrypted asset decrypted back to .png/.ogg/.m4a, the
+    encryption flags cleared in System.json, and a project file created if the
+    deployed build did not ship one.
+    """
+
+    log = log or (lambda _message: None)
+    progress = progress or (lambda _done, _total: None)
+    cancelled = cancelled or (lambda: False)
+
+    source = normalize_path(options.source)
+    game_root = find_game_root_upwards(source) or resolve_game_root(source)
+    detection = detect_engine(game_root, options.engine)
+    warnings: list[str] = list(detection.warnings)
+    errors: list[str] = []
+
+    if detection.engine not in PROJECT_MARKERS:
+        raise ValueError(
+            "Project mode supports RPG Maker MV and MZ only; "
+            f"detected engine: {detection.engine}."
+        )
+    if detection.confidence < 0.35:
+        raise ValueError(
+            "; ".join(detection.warnings)
+            or "The selected folder does not look like an RPG Maker MV/MZ game."
+        )
+
+    output = normalize_path(options.output)
+    output.mkdir(parents=True, exist_ok=True)
+    content_root = project_content_root(game_root)
+    entries = plan_project_copy(game_root, content_root, options.include_runtime)
+    if not entries:
+        raise ValueError(f"No project files were found in {game_root}.")
+
+    log(f"Game root: {game_root}")
+    log(f"Project: {output}")
+    log(f"Files to process: {len(entries)}")
+    if content_root != game_root:
+        log("Layout: www/ is flattened into the project root.")
+
+    key = resolve_key_arg(options.key, game_root, quiet=True)
+    encrypted_present = any(
+        source_path.suffix.lower() in ASSET_EXTENSIONS for source_path, _relative in entries
+    )
+    if encrypted_present and key is None:
+        errors.append("No RPG Maker encryption key was found; encrypted assets were left as they are.")
+
+    copy_jobs: list[tuple[Path, Path]] = []
+    asset_jobs: list[AssetJob] = []
+    skipped = 0
+    for source_path, relative in entries:
+        mapped = ASSET_EXTENSIONS.get(source_path.suffix.lower())
+        target_relative = relative.with_suffix(mapped[0]) if mapped else relative
+        target = safe_output_path(output, target_relative)
+        if target.exists() and not options.overwrite:
+            skipped += 1
+            continue
+        if mapped and key is not None:
+            asset_jobs.append(
+                AssetJob(source=source_path, output=target, kind=mapped[1], target_ext=mapped[0])
+            )
+        else:
+            copy_jobs.append((source_path, target))
+
+    total = len(copy_jobs) + len(asset_jobs)
+    done = skipped
+    grand_total = total + skipped
+    copied = 0
+    decrypted = 0
+    was_cancelled = False
+
+    for source_path, target in copy_jobs:
+        if cancelled():
+            was_cancelled = True
+            break
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source_path, target)
+            copied += 1
+        except OSError as exc:
+            errors.append(f"{relpath(source_path, game_root)}: copy failed: {exc}")
+        done += 1
+        progress(done, max(grand_total, 1))
+
+    if asset_jobs and not was_cancelled:
+        max_workers = options.workers or min(32, (os.cpu_count() or 4) + 4)
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(
+                    decrypt_asset_job, job, key, True, False, False, options.strict, True
+                )
+                for job in asset_jobs
+            ]
+            for future in as_completed(futures):
+                if cancelled():
+                    was_cancelled = True
+                    for pending in futures:
+                        pending.cancel()
+                    break
+                result = future.result()
+                if result.status == "ok":
+                    decrypted += 1
+                else:
+                    errors.append(f"{relpath(result.source, game_root)}: {result.message}")
+                done += 1
+                progress(done, max(grand_total, 1))
+
+    system_patched = False
+    package_patched = False
+    marker_created: str | None = None
+    if not was_cancelled:
+        system_patched, system_warnings = patch_system_json_for_editing(output)
+        warnings.extend(system_warnings)
+        package_patched = fix_package_json_main(output)
+        marker_created = ensure_project_marker(output, detection.engine)
+        if marker_created:
+            log(f"Created project file: {marker_created}")
+    else:
+        warnings.append("Cancelled: the project folder is incomplete.")
+
+    manifest = {
+        "mode": "project",
+        "engine": detection.engine,
+        "detection_confidence": detection.confidence,
+        "source_root": str(game_root),
+        "content_root": str(content_root),
+        "output": str(output),
+        "build_time": datetime.now(timezone.utc).isoformat(),
+        "files_copied": copied,
+        "files_decrypted": decrypted,
+        "files_skipped": skipped,
+        "key_detected": key is not None,
+        "encryption_flags_cleared": system_patched,
+        "package_json_fixed": package_patched,
+        "project_file_created": marker_created,
+        "runtime_files_included": options.include_runtime,
+        "cancelled": was_cancelled,
+        "warnings": warnings,
+        "errors": errors,
+    }
+    atomic_write_json(output / "project_manifest.json", manifest)
+
+    log(f"Copied: {copied}")
+    log(f"Decrypted: {decrypted}")
+    if skipped:
+        log(f"Skipped (already present): {skipped}")
+    if system_patched:
+        log("System.json: encryption flags cleared.")
+    for item in warnings:
+        log(f"Warning: {item}")
+    for item in errors:
+        log(f"Error: {item}")
+
+    return ProjectBuildResult(
+        output=output,
+        engine=detection.engine,
+        manifest=manifest,
+        files_copied=copied,
+        files_decrypted=decrypted,
+        files_skipped=skipped,
+        cancelled=was_cancelled,
+        warnings=warnings,
+        errors=errors,
+    )
+
+
 def print_key_candidates(candidates: list[KeyCandidate], root: Path) -> None:
     del root
     if not candidates:
@@ -2691,11 +3089,28 @@ def print_key_candidates(candidates: list[KeyCandidate], root: Path) -> None:
         print(f"   sources: {sources}")
 
 
+def find_keys_including_game_root(root: Path, max_text_mb: int = 25) -> list[KeyCandidate]:
+    """Search ``root`` for keys, then the game root above it if that found none.
+
+    Picking a subfolder such as ``www/img`` puts System.json and the plugins —
+    where keys live — outside the search path.
+    """
+
+    root = normalize_path(root)
+    candidates = find_keys(root, max_text_mb=max_text_mb)
+    if candidates:
+        return candidates
+    game_root = find_game_root_upwards(root)
+    if game_root is None or game_root == root:
+        return candidates
+    return find_keys(game_root, max_text_mb=max_text_mb)
+
+
 def resolve_key_arg(key_arg: str, root: Path, quiet: bool) -> bytes | None:
     if key_arg.lower() not in {"auto", ""}:
         return key_to_bytes(key_arg)
 
-    candidates = find_keys(root)
+    candidates = find_keys_including_game_root(root)
     if not candidates:
         return None
 
@@ -2947,6 +3362,39 @@ def command_extract(args: argparse.Namespace) -> int:
     return 1 if result.errors else 0
 
 
+def command_project(args: argparse.Namespace) -> int:
+    source = normalize_path(args.path)
+    if not source.exists():
+        eprint(f"Path does not exist: {source}")
+        return 2
+
+    output = args.out
+    if output is None:
+        output = DEFAULT_OUTPUT_PARENT / default_output_folder_name(source, "_project")
+
+    options = ProjectBuildOptions(
+        source=source,
+        output=output,
+        key=args.key,
+        engine=args.engine,
+        overwrite=args.overwrite,
+        include_runtime=args.include_runtime,
+        strict=not args.no_strict,
+        workers=args.workers,
+    )
+    try:
+        result = build_editable_project(options, log=print)
+    except ValueError as exc:
+        eprint(f"Error: {exc}")
+        return 2
+
+    print(f"Engine: {result.engine}")
+    print(f"Project: {result.output}")
+    print(f"Files copied: {result.files_copied}")
+    print(f"Files decrypted: {result.files_decrypted}")
+    return 1 if result.errors else 0
+
+
 def command_patch(args: argparse.Namespace) -> int:
     detection = detect_engine(args.game, args.engine)
     if detection.confidence < 0.35:
@@ -3062,6 +3510,31 @@ def command_self_test(args: argparse.Namespace) -> int:
         if any(path.is_dir() for path in flat_out.iterdir()):
             raise AssertionError("flat output must not create subfolders")
 
+        # A subfolder deep inside the game is still named after the game.
+        (root / "www" / "js").mkdir(parents=True, exist_ok=True)
+        (root / "www" / "js" / "rpg_core.js").write_text("// core\n", encoding="utf-8")
+        if default_output_folder_name(root / "www" / "img" / "pictures") != "Test":
+            raise AssertionError("output name for a subfolder ignored the game title")
+        if default_output_folder_name(root / "www" / "img", "_project") != "Test_project":
+            raise AssertionError("project suffix was not applied")
+
+        # Project mode: www is flattened, assets decrypted, flags cleared.
+        project_out = Path(tmp) / "Test_project"
+        build = build_editable_project(
+            ProjectBuildOptions(source=root / "www" / "img", output=project_out, overwrite=True)
+        )
+        if not (project_out / "data" / "System.json").is_file():
+            raise AssertionError("project build did not flatten www/")
+        if (project_out / "img" / "pictures" / "A.png").read_bytes() != png:
+            raise AssertionError("project build did not decrypt images")
+        if not (project_out / "Game.rpgproject").is_file():
+            raise AssertionError("project build did not create a project file")
+        rebuilt_system = json.loads((project_out / "data" / "System.json").read_text(encoding="utf-8"))
+        if rebuilt_system.get("hasEncryptedImages") or "encryptionKey" in rebuilt_system:
+            raise AssertionError("project build left the encryption flags in place")
+        if build.files_decrypted < 2:
+            raise AssertionError(f"project build decrypted too little: {build.files_decrypted}")
+
         masked_root = Path(tmp) / "MaskedGame"
         raw_key_text = "showDefault:eval"
         raw_key = raw_key_text.encode("utf-8")
@@ -3159,6 +3632,32 @@ def build_parser() -> argparse.ArgumentParser:
     extract.add_argument("--uberwolf-cli", type=Path, help="path to UberWolfCli executable")
     extract.add_argument("--wolftl-cli", type=Path, help="path to WolfTL executable")
     extract.set_defaults(func=command_extract)
+
+    project = subparsers.add_parser(
+        "project", help="rebuild a deployed MV/MZ game as an editable project folder"
+    )
+    project.add_argument("path", type=Path, help="game folder, or any folder inside it")
+    project.add_argument("-o", "--out", type=Path, help="project folder to create")
+    project.add_argument(
+        "--engine",
+        choices=sorted(SUPPORTED_ENGINES),
+        default=ENGINE_AUTO,
+        help="manual engine override",
+    )
+    project.add_argument(
+        "--key",
+        default="auto",
+        help="32-hex encryption key, or 'auto' to search project files (default)",
+    )
+    project.add_argument("--overwrite", action="store_true", help="replace files already in the project folder")
+    project.add_argument(
+        "--include-runtime",
+        action="store_true",
+        help="also copy the nw.js runtime (Game.exe, *.dll, locales/)",
+    )
+    project.add_argument("--no-strict", action="store_true")
+    project.add_argument("--workers", type=int, default=0)
+    project.set_defaults(func=command_project)
 
     patch = subparsers.add_parser("patch", help="apply translation through the selected engine backend")
     patch.add_argument("translation", type=Path)

@@ -70,6 +70,32 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertIn("Engine: rpgmaker-mz", self.window.log_edit.toPlainText())
         self.window._toggle_theme()
 
+    def test_project_mode_switches_the_run_target(self) -> None:
+        self.window.mode_control.set_value(self.gui.MODE_PROJECT)
+        self.assertTrue(self.window._is_project_mode())
+        self.assertEqual(self.window.extract_all_button.text(), "Собрать проект")
+        self.assertFalse(self.window.structure_switch.isEnabled())
+        self.assertTrue(self.window.include_runtime_check.isEnabled())
+
+        params = self.window._params()
+        self.assertIsNotNone(params)
+        self.assertEqual(params["mode"], self.gui.MODE_PROJECT)
+
+        self.window.mode_control.set_value(self.gui.MODE_ASSETS)
+        self.assertEqual(self.window.extract_all_button.text(), "Извлечь всё")
+        self.assertTrue(self.window.structure_switch.isEnabled())
+
+    def test_project_mode_names_the_folder_after_the_game(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_project_mode import make_deployed_mv_game
+
+        game = make_deployed_mv_game(Path(self._tmp.name))
+        self.window.auto_name_check.setChecked(True)
+        self.window.input_edit.setText(str(game / "www" / "img"))
+        self.assertEqual(self.window.output_name_edit.text(), "Marie's Adventure")
+        self.window.mode_control.set_value(self.gui.MODE_PROJECT)
+        self.assertEqual(self.window.output_name_edit.text(), "Marie's Adventure_project")
+
     def test_both_themes_produce_a_stylesheet(self) -> None:
         for name in ("dark", "light"):
             self.gui.THEME.use(name)
